@@ -227,7 +227,7 @@ final class TagIndex {
         }
         if let all = try? await asset.load(.metadata) {
             for item in all {
-                let id = item.identifier.rawValue.lowercased()
+                let id = (item.identifier?.rawValue ?? "").lowercased()
                 guard let value = (try? await item.load(.stringValue))?
                     .trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else { continue }
                 if m.genre.isEmpty,
