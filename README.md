@@ -3,6 +3,8 @@
 Pulse is a SwiftUI music player for your own audio files (mp3, m4a, aac, wav, aiff, flac, caf), made to look and feel like Apple Music on iOS 26.
 It needs no Mac to build: GitHub Actions makes the app, and you sideload it with AltStore or Sideloadly.
 
+**New in 3.0:** a Browse hub with albums, artists and genres; real playlists with smart lists and M3U import/export; bookmarks, an A–B loop and richer sleep timers; custom cover art; a listening heatmap, Year in Review and weekly goals; Spotlight search; CSV and playlist backups; seven accent colors and a theme switch. All 143 additions are listed in [FEATURES.md](FEATURES.md).
+
 ## Features
 
 - **Library:** one Songs screen with a large title, a pull-down search bar, sort (title, artist, recently added), a favorites filter and Play / Shuffle buttons. Playback follows the list you're looking at
@@ -20,9 +22,10 @@ It needs no Mac to build: GitHub Actions makes the app, and you sideload it with
 - **Playing bars** on the current song's cover: 5 bars from bass (left) to treble (right), from a live FFT of the song
 - **Gapless playback and crossfade (0–12 s):** the next song is loaded ahead and starts on the exact end of the current one, or blends in
 - **Equalizer** (in Settings): ten bands with Apple's `AVAudioUnitEQ`, live while playing, and presets like Bass Boost, Vocal, Rock and Podcast — plus a custom curve you drag yourself
-- **Song Stats** in every song's ⋯ menu: plays, time, rank, first and last played, file details
-- **Sleep timer:** 15 to 60 min or end of song, with a soft fade-out
-- **Settings** (gear): Always Shuffle, Haptics, Player Color from Cover, stats export / import
+- **Song Stats** in every song's ⋯ menu: plays, time, rank, first and last played, tags, file details and a cover-art shortcut
+- **Sleep timer:** 5 to 90 min presets, a custom 5–180 min timer, or end of song, with a soft fade-out
+- **Player Tools** (⋯ menu): jump 10/30 s, A–B loop, bookmarks, queue time and shuffle, similar songs, share, keep screen awake
+- **Settings** (gear): Always Shuffle, Haptics, Player Color, Theme, Accent Color, Keep Screen Awake, Browse, Playlists, Insights, Tools, stats export / import
 - **Listening stats** (in Settings):
   - lifetime listening time
   - a chart of the last 7 days
@@ -40,7 +43,14 @@ It needs no Mac to build: GitHub Actions makes the app, and you sideload it with
   - lock screen info
   - listening stats
   - the library and cover-art caches
-- `Sources/App.swift` has all the screens in SwiftUI: the list, mini player, full player, queue and stats
+- `Sources/App.swift` has the main screens in SwiftUI: the list, mini player, full player, queue and stats
+- `Sources/Extras.swift` holds the tag index, playlists, bookmarks, A–B loop, themes and helpers
+- `Sources/BrowseViews.swift` is Browse, Albums, Artists, Genres, Favorites, History and search
+- `Sources/PlaylistViews.swift` is playlists, smart lists, the add-songs sheet and M3U export
+- `Sources/InsightsViews.swift` is the heatmap, Year in Review, hourly chart, goals and top lists
+- `Sources/ToolsViews.swift` is player tools, custom covers, duplicates, bookmarks and backup/export
+- `Sources/System.swift` is Spotlight indexing, CSV/M3U files and custom cover storage
+- `FEATURES.md` lists every feature added in 3.0
 - `project.yml` is the XcodeGen project file (iOS 26.1+, iPhone, portrait)
 - `.github/workflows/build.yml` is the GitHub Actions build that makes the unsigned IPA
 - Battery and speed:

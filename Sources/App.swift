@@ -19,8 +19,16 @@ extension Color {
 @main
 struct MusicPlayerApp: App {
     @State private var player = Player()
+    @AppStorage("appearance") private var appearance = ThemeMode.system.rawValue
+    @AppStorage("accent") private var accent = AppAccent.pulse.rawValue
+
     var body: some Scene {
-        WindowGroup { RootView().environment(player).tint(.pulse) }
+        WindowGroup {
+            RootView()
+                .environment(player)
+                .tint(AppAccent.named(accent).color)
+                .preferredColorScheme(ThemeMode(rawValue: appearance)?.scheme)
+        }
     }
 }
 
@@ -77,6 +85,13 @@ struct RootView: View {
             }
             // "Open with" from Files, AirDrop or the share sheet.
             .onOpenURL { url in Task { await player.importFiles([url]) } }
+            // A song tapped in iOS Spotlight.
+            .onContinueUserActivity(Spotlight.activity) { activity in
+                Task {
+                    await player.reload()
+                    Spotlight.open(activity, in: player)
+                }
+            }
             .onChange(of: phase) { _, p in
                 // Pick up songs that arrived while away (an "Open with" that was still copying).
                 if p == .active { Task { await player.reload() } }
@@ -172,6 +187,7 @@ struct LibraryView: View {
     @AppStorage("favoritesOnly") private var favoritesOnly = false
     @State private var importing = false
     @State private var showSettings = false
+    @State private var showBrowse = false
     @State private var query = ""
 
     @State private var sortCache = SortCache()
@@ -201,8 +217,10 @@ struct LibraryView: View {
             // Pull down to show it, like Mail and Settings.
             .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "Songs, artists")
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
+                ToolbarItemGroup(placement: .topBarLeading) {
                     // White like Apple Music's bar icons; only + keeps the accent color.
+                    Button("Browse", systemImage: "square.grid.2x2") { showBrowse = true }
+                        .tint(.primary)
                     Button("Settings", systemImage: "gearshape") { showSettings = true }
                         .tint(.primary)
                 }
@@ -231,6 +249,7 @@ struct LibraryView: View {
                 if case .success(let urls) = r { Task { await player.importFiles(urls) } }
             }
             .sheet(isPresented: $showSettings) { SettingsView() }
+            .sheet(isPresented: $showBrowse) { BrowseView() }
             .sheet(item: Binding(get: { player.infoTrack }, set: { player.infoTrack = $0 })) { SongStatsView(track: $0) }
             .onChange(of: favoritesOnly) { Haptic.select() }
             .onChange(of: sort) { Haptic.select() }
@@ -363,6 +382,31 @@ struct TrackActions: View {
         Section {
             Button("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward") { player.playNext(track); Haptic.success() }
             Button("Add to Queue", systemImage: "text.line.last.and.arrowtriangle.forward") { player.addToQueue(track); Haptic.success() }
+        }
+        Section {
+            Menu {
+                ForEach(PlaylistStore.shared.lists) { p in
+                    Button(p.name) {
+                        PlaylistStore.shared.add(track, to: p.id)
+                        Haptic.success()
+                    }
+                }
+                if PlaylistStore.shared.lists.isEmpty {
+                    Text("No playlists yet")
+                }
+                Divider()
+                Button("New Playlist with This Song", systemImage: "plus") {
+                    let p = PlaylistStore.shared.create("New Playlist")
+                    PlaylistStore.shared.add(track, to: p.id)
+                    Haptic.success()
+                }
+            } label: {
+                Label("Add to Playlist", systemImage: "text.badge.plus")
+            }
+            Button("Add Similar to Queue", systemImage: "sparkles") {
+                Similar.add(to: player)
+                Haptic.success()
+            }
         }
         Section {
             Button(fav ? "Unfavorite" : "Favorite", systemImage: fav ? "star.slash" : "star.fill") {
@@ -589,8 +633,10 @@ struct NowPlayingView: View {
     @Environment(Player.self) private var player
     @Binding var isPresented: Bool
     @AppStorage("coverColor") private var coverColor = true
+    @AppStorage("keepAwake") private var keepAwake = false
     @State private var pane = PlayerPane.art
     @State private var showSleep = false
+    @State private var showTools = false
     @State private var drag: CGFloat = 0
     @State private var closing = false
     @GestureState private var dragging = false
@@ -662,7 +708,14 @@ struct NowPlayingView: View {
         .presentationBackground(.clear)
         .background(StatusBarOwner())
         .modifier(DeleteConfirm(active: true))
-        .onAppear { drag = 0; closing = false }
+        .sheet(isPresented: $showTools) { PlayerToolsView() }
+        .onAppear {
+            drag = 0
+            closing = false
+            if keepAwake { UIApplication.shared.isIdleTimerDisabled = true }
+        }
+        .onDisappear { UIApplication.shared.isIdleTimerDisabled = false }
+        .onChange(of: keepAwake) { _, on in UIApplication.shared.isIdleTimerDisabled = on }
         .onChange(of: player.current) { _, now in
             if now == nil { isPresented = false }
         }
@@ -785,6 +838,9 @@ struct NowPlayingView: View {
                 Menu {
                     Section {
                         ShareLink(item: t.url) { Label("Share Song", systemImage: "square.and.arrow.up") }
+                        Button { showTools = true } label: {
+                            Label("Player Tools", systemImage: "sparkles")
+                        }
                         Button { showSleep = true } label: {
                             Label("Sleep Timer", systemImage: "moon.zzz")
                             if let s = player.sleepStatus { Text(s) }
@@ -800,8 +856,11 @@ struct NowPlayingView: View {
                 .tint(.primary)
                 // Pops up from the ⋯ button, not from the middle of the cover.
                 .confirmationDialog("Sleep Timer", isPresented: $showSleep, titleVisibility: .visible) {
-                    ForEach([15, 30, 45, 60], id: \.self) { m in
-                        Button(m == 60 ? "1 Hour" : "\(m) Minutes") { player.setSleepTimer(minutes: m); Haptic.success() }
+                    ForEach([5, 10, 15, 20, 30, 45, 60, 90], id: \.self) { m in
+                        Button(m < 60 ? "\(m) Minutes" : m == 60 ? "1 Hour" : "1½ Hours") {
+                            player.setSleepTimer(minutes: m)
+                            Haptic.success()
+                        }
                     }
                     Button("End of Song") { player.sleepAtEndOfSong(); Haptic.success() }
                     if player.sleepActive {
@@ -1522,6 +1581,7 @@ struct SongStatsView: View {
     let track: Track
     @State private var duration: Double?
     @State private var size: Int?
+    @State private var index = TagIndex.shared
 
     var body: some View {
         let s = player.stats
@@ -1562,6 +1622,19 @@ struct SongStatsView: View {
                         LabeledContent("Last Played", value: last.formatted(.relative(presentation: .named)))
                     }
                 }
+                Section("Tags") {
+                    let m = index.meta(for: track)
+                    LabeledContent("Album", value: m.album.isEmpty ? "—" : m.album)
+                    LabeledContent("Genre", value: m.genre.isEmpty ? "—" : m.genre)
+                    LabeledContent("Year", value: m.year > 0 ? String(m.year) : "—")
+                    LabeledContent("Track Number", value: m.track > 0 ? String(m.track) : "—")
+                }
+                Section {
+                    NavigationLink { CoverPickerView(track: track) } label: {
+                        Label(Artwork.hasCustomCover(track.url) ? "Change Custom Cover" : "Set Custom Cover",
+                              systemImage: "photo")
+                    }
+                }
                 Section("File") {
                     if track.added != .distantPast {
                         LabeledContent("Added", value: track.added.formatted(date: .abbreviated, time: .omitted))
@@ -1584,6 +1657,7 @@ struct SongStatsView: View {
         // Count the song that's playing right now too.
         .onAppear { player.logListening() }
         .task {
+            index.scan(player.tracks)
             size = try? track.url.resourceValues(forKeys: [.fileSizeKey]).fileSize
             if let t = try? await AVURLAsset(url: track.url).load(.duration), t.seconds.isFinite { duration = t.seconds }
         }

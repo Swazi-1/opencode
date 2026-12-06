@@ -157,6 +157,7 @@ enum Artwork {
     /// Deleted songs' covers go too (a new song with the same file name must not show the old cover).
     static func forget(_ urls: [URL]) {
         guard !urls.isEmpty else { return }
+        Covers.forget(urls)
         // Memory keys are per pixel size and NSCache can't list them: just empty it, covers come back from disk.
         cache.removeAllObjects()
         let gone = Set(urls.map { diskPrefix($0) })
@@ -167,9 +168,34 @@ enum Artwork {
         }
     }
 
+    /// True when the user picked a cover for this song (or album).
+    static func hasCustomCover(_ url: URL) -> Bool {
+        Covers.exists(url)
+    }
+
+    /// Saves one image for one song or a whole album, then drops the old thumbnails so the new cover shows everywhere.
+    static func setCustomCover(_ image: UIImage?, for urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        Covers.save(image, for: urls)
+        cache.removeAllObjects()
+        let fm = FileManager.default
+        let names = (try? fm.contentsOfDirectory(atPath: diskDir.path)) ?? []
+        for u in urls {
+            let prefix = diskPrefix(u) + "-"
+            for f in names where f.hasPrefix(prefix) {
+                try? fm.removeItem(at: diskDir.appendingPathComponent(f, isDirectory: false))
+            }
+        }
+    }
+
     /// Instant cache check: .some(image), .some(nil) when the song has no art, nil when not loaded yet.
     static func cached(_ url: URL, px: CGFloat) -> UIImage?? {
         if let hit = cache.object(forKey: key(url, px)) { return .some(hit as? UIImage) }
+        // A cover the user picked wins over the one inside the file.
+        if let custom = Covers.image(url, px: px) {
+            remember(custom, url, px)
+            return .some(.some(custom))
+        }
         // Saved on disk from an earlier launch: a few KB, decodes in well under a millisecond.
         guard px <= diskMaxPx, let data = FileManager.default.contents(atPath: diskURL(url, px).path) else { return nil }
         let img = data.isEmpty ? nil : UIImage(data: data)?.preparingForDisplay()
@@ -190,6 +216,13 @@ enum Artwork {
 
     static func load(_ url: URL, px: CGFloat) async -> UIImage? {
         if let hit = cached(url, px: px) { return hit }
+        if let custom = Covers.image(url, px: px) {
+            remember(custom, url, px)
+            if px <= diskMaxPx {
+                try? (custom.jpegData(compressionQuality: 0.85) ?? Data()).write(to: diskURL(url, px), options: .atomic)
+            }
+            return custom
+        }
         let img = await decode(url, px: px)
         // A cancelled load (row scrolled away) isn't "no art": don't remember it.
         if img == nil, Task.isCancelled { return nil }
@@ -502,14 +535,19 @@ final class Player: NSObject, EnginePlayerDelegate {
     /// Sizes of everything Pulse keeps on disk (songs, lyrics, covers, little save files) and the room left on the phone.
     func storageBreakdown() async -> StorageBreakdown {
         let d = dir
-        let extras = [libraryFile, queueFile]
+        let support = d.deletingLastPathComponent()
+        let caches = libraryFile.deletingLastPathComponent()
+        let extras = [libraryFile, queueFile,
+                      support.appendingPathComponent("Playlists.json", isDirectory: false),
+                      support.appendingPathComponent("Bookmarks.json", isDirectory: false),
+                      caches.appendingPathComponent("metadata.json", isDirectory: false)]
         return await Task.detached(priority: .utility) {
             var s = StorageBreakdown()
             s.music = (Self.audioFiles(in: d) ?? []).reduce(Int64(0)) { sum, u in
                 sum + Int64((try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
             }
             s.lyrics = LyricsStore.diskUsage()
-            s.artwork = Artwork.diskUsage()
+            s.artwork = Artwork.diskUsage() + Covers.diskUsage()
             s.other = extras.reduce(Int64(0)) { sum, u in
                 sum + Int64((try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
             }
@@ -665,6 +703,27 @@ final class Player: NSObject, EnginePlayerDelegate {
     }
 
     private func saveFavorites() { UserDefaults.standard.set(Array(favorites), forKey: "favorites") }
+
+    /// A new cover was picked for the playing song: show it now instead of waiting for the next song.
+    func refreshArtwork() {
+        guard let t = current else { return }
+        let img = Artwork.cached(t.url, px: 1000) ?? Artwork.anySmall(t.url)
+        art = img
+        background = img.map { Artwork.background(of: $0) } ?? Artwork.defaultBackground
+        lockArt = Artwork.nowPlaying(img ?? Artwork.placeholder)
+        updateNowPlaying()
+        // A removed custom cover has to go back to the art inside the file, which takes a moment to decode.
+        if img == nil {
+            Task {
+                let (image, bg) = await Artwork.forPlayer(t.url)
+                guard current == t else { return }
+                art = image
+                background = bg
+                lockArt = Artwork.nowPlaying(image ?? Artwork.placeholder)
+                updateNowPlaying()
+            }
+        }
+    }
 
     // MARK: Queue
 

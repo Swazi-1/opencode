@@ -12,6 +12,9 @@ struct SettingsView: View {
     @AppStorage("crossfade") private var crossfade = 0.0
     @AppStorage("haptics") private var haptics = true
     @AppStorage("coverColor") private var coverColor = true
+    @AppStorage("keepAwake") private var keepAwake = false
+    @AppStorage("appearance") private var appearance = ThemeMode.system.rawValue
+    @AppStorage("accent") private var accent = AppAccent.pulse.rawValue
     @State private var exporting = false
     @State private var exportDoc: StatsDocument?
     @State private var importing = false
@@ -40,6 +43,55 @@ struct SettingsView: View {
                             NavigationLink { EqualizerView() } label: { EqualizerRow() }
                                 .buttonStyle(CardPressStyle())
                                 .accessibilityHint("Opens the Equalizer")
+                            CardDivider()
+                            SettingsToggle(icon: "sun.max.fill", colors: [.orange, .yellow], title: "Keep Screen Awake",
+                                           subtitle: "While the full player is open", isOn: $keepAwake)
+                        }
+                    }
+
+                    SettingsGroup("Appearance") {
+                        SettingsCard {
+                            HStack(spacing: 14) {
+                                IconTile(systemImage: "circle.lefthalf.filled", colors: [.indigo, .purple])
+                                Text("Theme")
+                                Spacer(minLength: 8)
+                                Picker("Theme", selection: $appearance) {
+                                    ForEach(ThemeMode.allCases) { Text($0.title).tag($0.rawValue) }
+                                }
+                                .pickerStyle(.menu)
+                                .tint(.secondary)
+                            }
+                            .padding(.vertical, 10)
+                            CardDivider()
+                            AccentPicker(raw: $accent)
+                        }
+                    }
+
+                    SettingsGroup("Browse & Organize", footer: "Albums, artists and genres come from the tags inside your songs and are read once in the background.") {
+                        SettingsCard {
+                            NavigationLink { BrowseContent() } label: {
+                                ExtraNavRow(icon: "square.grid.2x2.fill", colors: [.blue, .indigo], title: "Browse",
+                                            subtitle: "Albums, artists, genres and search")
+                            }
+                            .buttonStyle(CardPressStyle())
+                            CardDivider()
+                            NavigationLink { PlaylistsView() } label: {
+                                ExtraNavRow(icon: "music.note.list", colors: [.purple, .indigo], title: "Playlists",
+                                            subtitle: "Your lists and smart playlists")
+                            }
+                            .buttonStyle(CardPressStyle())
+                            CardDivider()
+                            NavigationLink { InsightsView() } label: {
+                                ExtraNavRow(icon: "chart.bar.xaxis", colors: [.green, .teal], title: "Insights",
+                                            subtitle: "Heatmap, year in review, goals")
+                            }
+                            .buttonStyle(CardPressStyle())
+                            CardDivider()
+                            NavigationLink { ToolsView() } label: {
+                                ExtraNavRow(icon: "wrench.and.screwdriver.fill", colors: [.gray, .blue], title: "Tools",
+                                            subtitle: "Duplicates, covers, backups")
+                            }
+                            .buttonStyle(CardPressStyle())
                         }
                     }
 
@@ -128,7 +180,9 @@ struct SettingsView: View {
                 Text("That file isn't a Pulse listening stats export.")
             }
         }
-        .tint(.pulse)
+        .tint(AppAccent.named(accent).color)
+        .songStatsSheet(player)
+        .modifier(DeleteConfirm(active: true))
         .onAppear { player.logListening() }
         .task(id: player.tracks.count) { storage = await player.storageBreakdown().used }
         .onChange(of: alwaysShuffle) { _, on in
@@ -139,6 +193,8 @@ struct SettingsView: View {
         // A new crossfade length counts for the song that's playing too, not only from the next one.
         .onChange(of: crossfade) { Haptic.select(); player.refreshPlan() }
         .onChange(of: coverColor) { Haptic.select() }
+        .onChange(of: appearance) { Haptic.select() }
+        .onChange(of: accent) { Haptic.select() }
     }
 }
 
@@ -688,7 +744,7 @@ private func storageShare(_ part: Int64, of total: Int64) -> String {
 private struct AboutFooter: View {
     var body: some View {
         let info = Bundle.main.infoDictionary
-        let version = info?["CFBundleShortVersionString"] as? String ?? "2.0"
+        let version = info?["CFBundleShortVersionString"] as? String ?? "3.0"
         VStack(spacing: 8) {
             Image("AppLogo")
                 .resizable()
@@ -701,5 +757,46 @@ private struct AboutFooter: View {
         .frame(maxWidth: .infinity)
         .padding(.top, 4)
         .accessibilityElement(children: .combine)
+    }
+}
+
+/// The tint swatches in Settings → Appearance.
+private struct AccentPicker: View {
+    @Binding var raw: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 14) {
+                IconTile(systemImage: "paintbrush.fill", colors: [.pink, .purple])
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Accent Color")
+                    Text("Buttons, links and sliders").font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+            HStack(spacing: 14) {
+                ForEach(AppAccent.allCases) { accent in
+                    Button {
+                        raw = accent.rawValue
+                        Haptic.select()
+                    } label: {
+                        Circle()
+                            .fill(accent.color)
+                            .frame(width: 26, height: 26)
+                            .overlay {
+                                Circle().strokeBorder(.white, lineWidth: raw == accent.rawValue ? 3 : 0)
+                            }
+                            .overlay {
+                                Circle()
+                                    .strokeBorder(Color.primary.opacity(raw == accent.rawValue ? 0.4 : 0.08), lineWidth: 1)
+                                    .padding(-3)
+                            }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(accent.title)
+                    .accessibilityAddTraits(raw == accent.rawValue ? .isSelected : [])
+                }
+            }
+        }
+        .padding(.vertical, 14)
     }
 }
