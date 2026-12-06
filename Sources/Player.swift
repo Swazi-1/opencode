@@ -270,7 +270,7 @@ enum Artwork {
 }
 
 @MainActor @Observable
-final class Player: NSObject, AVAudioPlayerDelegate {
+final class Player: NSObject, EnginePlayerDelegate {
     private(set) var tracks: [Track] = []
     private(set) var current: Track?
     private(set) var isPlaying = false
@@ -308,14 +308,14 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     /// The list is the whole library in your own dragged order: songs added later still join its end.
     @ObservationIgnored private var contextFollowsLibrary = false
 
-    @ObservationIgnored private var audio: AVAudioPlayer?
+    @ObservationIgnored private var audio: EnginePlayer?
     @ObservationIgnored private var lockArt: MPMediaItemArtwork?
     @ObservationIgnored private var sleepTask: Task<Void, Never>?
     /// Gapless: the next song, opened and buffered before this one ends, then started at the exact end.
-    @ObservationIgnored private var preload: (track: Track, player: AVAudioPlayer, armed: Bool)?
+    @ObservationIgnored private var preload: (track: Track, player: EnginePlayer, armed: Bool)?
     @ObservationIgnored private var gaplessTask: Task<Void, Never>?
     /// Crossfade: the old song keeps fading out here after the new one has taken over.
-    @ObservationIgnored private var fadingOut: AVAudioPlayer?
+    @ObservationIgnored private var fadingOut: EnginePlayer?
     @ObservationIgnored private var reloading = false
     @ObservationIgnored private var reloadAgain = false
     @ObservationIgnored private var resumeAfterInterruption = false
@@ -530,7 +530,10 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         var skipped: [String] = []
         var replaced: [String] = []
         func size(_ u: URL) -> Int { (try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? -1 }
-        func length(_ u: URL) -> TimeInterval? { (try? AVAudioPlayer(contentsOf: u))?.duration }
+        func length(_ u: URL) -> TimeInterval? {
+            guard let f = try? AVAudioFile(forReading: u), f.processingFormat.sampleRate > 0 else { return nil }
+            return Double(f.length) / f.processingFormat.sampleRate
+        }
         for u in urls {
             let ok = u.startAccessingSecurityScopedResource()
             defer { if ok { u.stopAccessingSecurityScopedResource() } }
@@ -760,9 +763,9 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     /// False if the file won't open (corrupt, half-copied), so callers can skip to the next one.
     /// `ready` is a gapless player that's already running the song.
     @discardableResult
-    private func start(_ t: Track, autoplay: Bool = true, at position: TimeInterval = 0, ready: AVAudioPlayer? = nil) -> Bool {
+    private func start(_ t: Track, autoplay: Bool = true, at position: TimeInterval = 0, ready: EnginePlayer? = nil) -> Bool {
         if ready == nil { discardPreload(); endFade() }
-        guard let a = ready ?? (try? AVAudioPlayer(contentsOf: t.url)) else {
+        guard let a = ready ?? (try? EnginePlayer(url: t.url)) else {
             isPlaying = audio?.isPlaying ?? false
             updateNowPlaying()
             return false
@@ -857,7 +860,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         gaplessTask = Task { [weak self] in
             // Crossfade is read when it's needed (and Settings re-plans on a change), so a new length counts for this song too.
             guard let self, await self.wait(untilLeft: max(6, self.crossfade + 5), a) else { return }
-            guard let t = self.gaplessNext(), let p = try? AVAudioPlayer(contentsOf: t.url) else { return }
+            guard let t = self.gaplessNext(), let p = try? EnginePlayer(url: t.url) else { return }
             p.delegate = self
             p.prepareToPlay()
             self.preload = (t, p, false)
@@ -882,7 +885,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     }
 
     /// New song fades in while the old one fades out; the player shows the new song straight away.
-    private func blend(from old: AVAudioPlayer, to p: AVAudioPlayer, track t: Track, over cf: TimeInterval) {
+    private func blend(from old: EnginePlayer, to p: EnginePlayer, track t: Track, over cf: TimeInterval) {
         endFade()
         let target = old.volume
         p.volume = 0
@@ -904,14 +907,14 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     }
 
     /// Takes over a next song that's already playing, moving the queue/list along like next() would.
-    private func adopt(_ t: Track, _ p: AVAudioPlayer) {
+    private func adopt(_ t: Track, _ p: EnginePlayer) {
         if repeatMode != .one {
             if !upNext.isEmpty { upNext.removeFirst() } else { anchor = t }
         }
         start(t, ready: p)
     }
 
-    private func wait(untilLeft s: TimeInterval, _ a: AVAudioPlayer) async -> Bool {
+    private func wait(untilLeft s: TimeInterval, _ a: EnginePlayer) async -> Bool {
         while !Task.isCancelled {
             guard audio === a, a.isPlaying else { return false }
             let left = a.duration - a.currentTime - s
@@ -1236,7 +1239,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     }
 
     // Only react if it's still the current player: a late callback after a skip must not skip again.
-    nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+    nonisolated func enginePlayerDidFinishPlaying(_ player: EnginePlayer, successfully flag: Bool) {
         let id = ObjectIdentifier(player)
         Task { @MainActor in
             guard let a = self.audio, ObjectIdentifier(a) == id else { return }
@@ -1244,7 +1247,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         }
     }
 
-    nonisolated func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: (any Error)?) {
+    nonisolated func enginePlayerDecodeError(_ player: EnginePlayer, error: (any Error)?) {
         let id = ObjectIdentifier(player)
         Task { @MainActor in
             guard let a = self.audio, ObjectIdentifier(a) == id else { return }

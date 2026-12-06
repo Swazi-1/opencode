@@ -19,6 +19,7 @@ It needs no Mac to build: GitHub Actions makes the app, and you sideload it with
 - **Up Next queue:** inside the player, with shuffle and repeat on top. Swipe a song right for Play Next, or use Add to Queue. Drag the ≡ handles to reorder anything coming up.
 - **Playing bars** on the current song's cover: 5 bars from bass (left) to treble (right), from a live FFT of the song
 - **Gapless playback and crossfade (0–12 s):** the next song is loaded ahead and starts on the exact end of the current one, or blends in
+- **Equalizer** (in Settings): ten bands with Apple's `AVAudioUnitEQ`, live while playing, and presets like Bass Boost, Vocal, Rock and Podcast — plus a custom curve you drag yourself
 - **Song Stats** in every song's ⋯ menu: plays, time, rank, first and last played, file details
 - **Sleep timer:** 15 to 60 min or end of song, with a soft fade-out
 - **Settings** (gear): Always Shuffle, Haptics, Player Color from Cover, stats export / import

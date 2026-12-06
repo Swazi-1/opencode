@@ -36,6 +36,10 @@ struct SettingsView: View {
                                            subtitle: "Every song you tap plays shuffled", isOn: $alwaysShuffle)
                             CardDivider()
                             CrossfadeControl(seconds: $crossfade)
+                            CardDivider()
+                            NavigationLink { EqualizerView() } label: { EqualizerRow() }
+                                .buttonStyle(CardPressStyle())
+                                .accessibilityHint("Opens the Equalizer")
                         }
                     }
 
