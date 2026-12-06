@@ -1,0 +1,1529 @@
+import Accelerate
+import AVFoundation
+import CryptoKit
+import ImageIO
+import MediaPlayer
+import Observation
+import SwiftUI
+import UIKit
+
+struct Track: Identifiable, Hashable, Sendable {
+    let url: URL
+    var id: URL { url }
+    var title: String
+    var artist: String
+    var added: Date
+}
+
+enum RepeatMode: String {
+    case off, all, one
+    var icon: String { self == .one ? "repeat.1" : "repeat" }
+}
+
+enum SortMode: String, CaseIterable, Identifiable {
+    case title = "Title", artist = "Artist", recent = "Recently Added"
+    var id: Self { self }
+}
+
+/// Lifetime listening, saved on the phone. Songs are keyed by file name so they survive reloads.
+struct ListenStats: Codable {
+    var since = Date.now
+    var seconds: Double = 0
+    var plays = 0
+    var artists: [String: Double] = [:]
+    var songs: [String: Double] = [:]
+    var songPlays: [String: Int] = [:]
+    /// Seconds per calendar day ("2026-12-4"), for the week chart and the streak.
+    var days: [String: Double] = [:]
+    /// When each song was first and last played (only known for listening after this was added).
+    var firstPlayed: [String: Date] = [:]
+    var lastPlayed: [String: Date] = [:]
+    /// Seconds per hour of the day ("0"..."23"), for When You Listen (only known for listening after this was added).
+    var hours: [String: Double] = [:]
+
+    static func dayKey(_ d: Date) -> String {
+        let c = Calendar.current.dateComponents([.year, .month, .day], from: d)
+        return "\(c.year ?? 0)-\(c.month ?? 0)-\(c.day ?? 0)"
+    }
+
+    static func load() -> ListenStats {
+        guard let d = UserDefaults.standard.data(forKey: "stats"),
+              let s = try? JSONDecoder().decode(ListenStats.self, from: d) else { return ListenStats() }
+        return s
+    }
+
+    func save() {
+        if let d = try? JSONEncoder().encode(self) { UserDefaults.standard.set(d, forKey: "stats") }
+    }
+
+    /// Adds another set of stats on top of this one (used by Import → Add).
+    mutating func merge(_ o: ListenStats) {
+        since = min(since, o.since)
+        seconds += o.seconds
+        plays += o.plays
+        artists.merge(o.artists, uniquingKeysWith: +)
+        songs.merge(o.songs, uniquingKeysWith: +)
+        songPlays.merge(o.songPlays, uniquingKeysWith: +)
+        days.merge(o.days, uniquingKeysWith: +)
+        firstPlayed.merge(o.firstPlayed, uniquingKeysWith: min)
+        lastPlayed.merge(o.lastPlayed, uniquingKeysWith: max)
+        hours.merge(o.hours, uniquingKeysWith: +)
+    }
+
+    /// A deleted song's own numbers go (lifetime totals stay), so a new file with the same name starts from zero.
+    mutating func forgetSong(_ name: String) {
+        songs[name] = nil
+        songPlays[name] = nil
+        firstPlayed[name] = nil
+        lastPlayed[name] = nil
+    }
+
+    /// Readable JSON file for Export.
+    func exported() -> Data {
+        let e = JSONEncoder()
+        e.outputFormatting = [.prettyPrinted, .sortedKeys]
+        e.dateEncodingStrategy = .iso8601
+        return (try? e.encode(self)) ?? Data()
+    }
+
+    /// nil if the file isn't a stats export (any JSON object would decode to empty stats, so those are refused too).
+    static func imported(from data: Data) -> ListenStats? {
+        let iso = JSONDecoder()
+        iso.dateDecodingStrategy = .iso8601
+        guard let s = (try? iso.decode(ListenStats.self, from: data)) ?? (try? JSONDecoder().decode(ListenStats.self, from: data)),
+              s.seconds > 0 || s.plays > 0 || !s.days.isEmpty else { return nil }
+        return s
+    }
+}
+
+/// Reads every field as optional, so adding a field later can never fail the decode and wipe someone's lifetime stats.
+extension ListenStats {
+    init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init()
+        since = try c.decodeIfPresent(Date.self, forKey: .since) ?? since
+        seconds = try c.decodeIfPresent(Double.self, forKey: .seconds) ?? 0
+        plays = try c.decodeIfPresent(Int.self, forKey: .plays) ?? 0
+        artists = try c.decodeIfPresent([String: Double].self, forKey: .artists) ?? [:]
+        songs = try c.decodeIfPresent([String: Double].self, forKey: .songs) ?? [:]
+        songPlays = try c.decodeIfPresent([String: Int].self, forKey: .songPlays) ?? [:]
+        days = try c.decodeIfPresent([String: Double].self, forKey: .days) ?? [:]
+        firstPlayed = (try? c.decodeIfPresent([String: Date].self, forKey: .firstPlayed)) ?? [:]
+        lastPlayed = (try? c.decodeIfPresent([String: Date].self, forKey: .lastPlayed)) ?? [:]
+        hours = (try? c.decodeIfPresent([String: Double].self, forKey: .hours)) ?? [:]
+    }
+}
+
+/// Cover art: read from the file's tags, downsampled with ImageIO (never decodes the full-size image), cached in memory.
+/// Songs without art are cached too, so their tags aren't parsed again on every scroll.
+enum Artwork {
+    nonisolated(unsafe) private static let cache: NSCache<NSString, AnyObject> = {
+        let c = NSCache<NSString, AnyObject>()
+        c.countLimit = 1000
+        c.totalCostLimit = 48 << 20 // ~48 MB of decoded art, so background playback stays light
+        return c
+    }()
+    static let defaultBackground = Color(white: 0.18)
+
+    private static func key(_ url: URL, _ px: CGFloat) -> NSString { "\(url.lastPathComponent)#\(Int(px))" as NSString }
+
+    /// Small covers (list rows, mini player) are also saved as little JPEGs in Caches,
+    /// so after iOS closes the app they show on the first frame instead of loading in.
+    private static let diskMaxPx: CGFloat = 300
+    private static let diskDir: URL = {
+        let d = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("art", isDirectory: true)
+        try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        return d
+    }()
+
+    private static func diskPrefix(_ url: URL) -> String {
+        SHA256.hash(data: Data(url.lastPathComponent.utf8)).prefix(12).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func diskURL(_ url: URL, _ px: CGFloat) -> URL {
+        diskDir.appendingPathComponent("\(diskPrefix(url))-\(Int(px))", isDirectory: false)
+    }
+
+    /// Bytes the saved covers take in Caches (Settings → Storage).
+    static func diskUsage() -> Int64 {
+        let fm = FileManager.default
+        guard let names = try? fm.contentsOfDirectory(atPath: diskDir.path) else { return 0 }
+        return names.reduce(Int64(0)) { sum, name in
+            let u = diskDir.appendingPathComponent(name, isDirectory: false)
+            return sum + Int64((try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        }
+    }
+
+    /// Deleted songs' covers go too (a new song with the same file name must not show the old cover).
+    static func forget(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        // Memory keys are per pixel size and NSCache can't list them: just empty it, covers come back from disk.
+        cache.removeAllObjects()
+        let gone = Set(urls.map { diskPrefix($0) })
+        let fm = FileManager.default
+        for f in (try? fm.contentsOfDirectory(atPath: diskDir.path)) ?? [] {
+            guard let dash = f.firstIndex(of: "-"), gone.contains(String(f[..<dash])) else { continue }
+            try? fm.removeItem(at: diskDir.appendingPathComponent(f, isDirectory: false))
+        }
+    }
+
+    /// Instant cache check: .some(image), .some(nil) when the song has no art, nil when not loaded yet.
+    static func cached(_ url: URL, px: CGFloat) -> UIImage?? {
+        if let hit = cache.object(forKey: key(url, px)) { return .some(hit as? UIImage) }
+        // Saved on disk from an earlier launch: a few KB, decodes in well under a millisecond.
+        guard px <= diskMaxPx, let data = FileManager.default.contents(atPath: diskURL(url, px).path) else { return nil }
+        let img = data.isEmpty ? nil : UIImage(data: data)?.preparingForDisplay()
+        remember(img, url, px)
+        return .some(img)
+    }
+
+    /// The biggest small copy saved on disk for this song (list rows, mini player), or nil if there's none or it has no art.
+    static func anySmall(_ url: URL) -> UIImage? {
+        let p = diskPrefix(url) + "-"
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: diskDir.path)) ?? []
+        let sizes = names.filter { $0.hasPrefix(p) }.compactMap { Int($0.dropFirst(p.count)) }
+        for px in sizes.sorted(by: >) {
+            if let hit = cached(url, px: CGFloat(px)), let img = hit { return img }
+        }
+        return nil
+    }
+
+    static func load(_ url: URL, px: CGFloat) async -> UIImage? {
+        if let hit = cached(url, px: px) { return hit }
+        let img = await decode(url, px: px)
+        // A cancelled load (row scrolled away) isn't "no art": don't remember it.
+        if img == nil, Task.isCancelled { return nil }
+        remember(img, url, px)
+        if px <= diskMaxPx {
+            // An empty file means "this song has no art".
+            try? (img?.jpegData(compressionQuality: 0.85) ?? Data()).write(to: diskURL(url, px), options: .atomic)
+        }
+        return img
+    }
+
+    private static func remember(_ img: UIImage?, _ url: URL, _ px: CGFloat) {
+        let cost = img?.cgImage.map { $0.bytesPerRow * $0.height } ?? 0
+        cache.setObject((img as AnyObject?) ?? NSNull(), forKey: key(url, px), cost: cost)
+    }
+
+    private static func decode(_ url: URL, px: CGFloat) async -> UIImage? {
+        guard let items = try? await AVURLAsset(url: url).load(.commonMetadata),
+              let item = AVMetadataItem.metadataItems(from: items, filteredByIdentifier: .commonIdentifierArtwork).first,
+              let data = try? await item.load(.dataValue),
+              let src = CGImageSourceCreateWithData(data as CFData, nil),
+              let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, [
+                  kCGImageSourceCreateThumbnailFromImageAlways: true,
+                  kCGImageSourceCreateThumbnailWithTransform: true,
+                  kCGImageSourceThumbnailMaxPixelSize: px,
+              ] as CFDictionary)
+        else { return nil }
+        return UIImage(cgImage: cg)
+    }
+
+    /// Big art for the player plus a background color taken from it, both made off the main thread.
+    static func forPlayer(_ url: URL) async -> (UIImage?, Color) {
+        guard let img = await load(url, px: 1000) else { return (nil, defaultBackground) }
+        return (img, background(of: img))
+    }
+
+    /// Averages the art down to 8×8 pixels, then keeps the hue but caps brightness so white text stays readable.
+    static func background(of img: UIImage) -> Color {
+        guard let cg = img.cgImage else { return defaultBackground }
+        var px = [UInt8](repeating: 0, count: 8 * 8 * 4)
+        let ok = px.withUnsafeMutableBytes { buf -> Bool in
+            guard let ctx = CGContext(data: buf.baseAddress, width: 8, height: 8, bitsPerComponent: 8, bytesPerRow: 32,
+                                      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+            else { return false }
+            ctx.interpolationQuality = .medium
+            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: 8, height: 8))
+            return true
+        }
+        guard ok else { return defaultBackground }
+        var r = 0, g = 0, b = 0
+        for i in stride(from: 0, to: px.count, by: 4) { r += Int(px[i]); g += Int(px[i + 1]); b += Int(px[i + 2]) }
+        let n = CGFloat(64 * 255)
+        var h: CGFloat = 0, s: CGFloat = 0, v: CGFloat = 0
+        UIColor(red: CGFloat(r) / n, green: CGFloat(g) / n, blue: CGFloat(b) / n, alpha: 1).getHue(&h, saturation: &s, brightness: &v, alpha: nil)
+        return Color(hue: h, saturation: min(s, 0.6), brightness: min(max(v, 0.22), 0.42))
+    }
+
+    /// Shown on the lock screen when a song has no cover art.
+    static let placeholder: UIImage = {
+        let s: CGFloat = 600
+        return UIGraphicsImageRenderer(size: CGSize(width: s, height: s)).image { ctx in
+            let colors = [UIColor.systemPink.cgColor, UIColor.systemPurple.cgColor] as CFArray
+            if let g = CGGradient(colorsSpace: nil, colors: colors, locations: nil) {
+                ctx.cgContext.drawLinearGradient(g, start: .zero, end: CGPoint(x: s, y: s), options: [])
+            }
+            let cfg = UIImage.SymbolConfiguration(pointSize: 250, weight: .semibold)
+            if let note = UIImage(systemName: "music.note", withConfiguration: cfg)?.withTintColor(.white, renderingMode: .alwaysOriginal) {
+                note.draw(at: CGPoint(x: (s - note.size.width) / 2, y: (s - note.size.height) / 2))
+            }
+        }
+    }()
+
+    /// Built outside the main actor with a @Sendable handler: MediaPlayer calls it on a background
+    /// thread, and a main-actor closure here traps at runtime.
+    static func nowPlaying(_ img: UIImage) -> MPMediaItemArtwork {
+        MPMediaItemArtwork(boundsSize: img.size) { @Sendable _ in img }
+    }
+}
+
+@MainActor @Observable
+final class Player: NSObject, AVAudioPlayerDelegate {
+    private(set) var tracks: [Track] = []
+    private(set) var current: Track?
+    private(set) var isPlaying = false
+    private(set) var art: UIImage?
+    private(set) var background = Artwork.defaultBackground
+    private(set) var favorites = Set(UserDefaults.standard.stringArray(forKey: "favorites") ?? [])
+    private(set) var shuffle = UserDefaults.standard.bool(forKey: "shuffle") || UserDefaults.standard.bool(forKey: "alwaysShuffle")
+    /// The playing song's lyrics: timed (LRCLIB) or plain (the file's own tags, or LRCLIB's plain text).
+    private(set) var lyrics: Lyrics?
+    /// Still looking: the saved copy, the file's tags, then LRCLIB.
+    private(set) var lyricsLoading = false
+    @ObservationIgnored private var lyricsTask: Task<Void, Never>?
+    /// File name the lyrics belong to, so repeat-one doesn't load them again.
+    @ObservationIgnored private var lyricsFor: String?
+    private(set) var repeatMode = RepeatMode(rawValue: UserDefaults.standard.string(forKey: "repeat") ?? "") ?? .off
+    /// Songs added with Play Next / Add to Queue. They play before the rest of the list.
+    private(set) var upNext: [Track] = []
+    private(set) var sleepEnd: Date?
+    private(set) var sleepAfterSong = false
+    /// Set by any Delete button; the confirmation dialog reads it.
+    var pendingDelete: Track?
+    /// Set by a song's ⋯ → Song Stats; the library shows the sheet.
+    var infoTrack: Track?
+    private(set) var stats = ListenStats.load()
+    /// Set after an import that skipped files (a format Pulse can't play, a failed copy); the library shows it once.
+    var importNotice: String?
+
+    /// The shuffled play order (only used while shuffle is on).
+    private var shuffled: [Track] = []
+    /// The list playback runs through when shuffle is off: the songs as shown when you picked one
+    /// (favorites only, search, sort), or your own order after dragging in the queue. nil = whole library.
+    private var context: [Track]?
+    /// Where we are in the list. Queued songs play without moving it.
+    private var anchor: Track?
+    /// The list is the whole library in your own dragged order: songs added later still join its end.
+    @ObservationIgnored private var contextFollowsLibrary = false
+
+    @ObservationIgnored private var audio: AVAudioPlayer?
+    @ObservationIgnored private var lockArt: MPMediaItemArtwork?
+    @ObservationIgnored private var sleepTask: Task<Void, Never>?
+    /// Gapless: the next song, opened and buffered before this one ends, then started at the exact end.
+    @ObservationIgnored private var preload: (track: Track, player: AVAudioPlayer, armed: Bool)?
+    @ObservationIgnored private var gaplessTask: Task<Void, Never>?
+    /// Crossfade: the old song keeps fading out here after the new one has taken over.
+    @ObservationIgnored private var fadingOut: AVAudioPlayer?
+    @ObservationIgnored private var reloading = false
+    @ObservationIgnored private var reloadAgain = false
+    @ObservationIgnored private var resumeAfterInterruption = false
+    @ObservationIgnored private var playingSince: Date?
+    @ObservationIgnored private var listenedThisSong: TimeInterval = 0
+    @ObservationIgnored private var meterLow: Float = -30
+    @ObservationIgnored private var meterHigh: Float = -10
+    @ObservationIgnored private var meterHistory: [Float] = [0, 0, 0, 0, 0, 0, 0]
+    @ObservationIgnored private var spectrum = Spectrum()
+    @ObservationIgnored private let dir = Player.musicFolder()
+    nonisolated static let exts: Set<String> = ["mp3", "m4a", "m4b", "aac", "wav", "aif", "aiff", "aifc", "flac", "caf"]
+
+    /// Songs live in a private folder inside the app (Library/Application Support/Music) that the Files app can't see.
+    /// Older versions kept them in Documents, which Files shows: those are moved over once.
+    /// A move is a rename on the same disk: the very same files, same quality, same "added" date.
+    nonisolated private static func musicFolder() -> URL {
+        let fm = FileManager.default
+        let music = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Music", isDirectory: true)
+        try? fm.createDirectory(at: music, withIntermediateDirectories: true)
+        let docs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        for folder in [docs, docs.appendingPathComponent("Inbox", isDirectory: true)] {
+            let files = (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)) ?? []
+            for u in files where exts.contains(u.pathExtension.lowercased()) {
+                let dest = music.appendingPathComponent(u.lastPathComponent, isDirectory: false)
+                // Never overwrite: a clash leaves the old file where it is.
+                if !fm.fileExists(atPath: dest.path) { try? fm.moveItem(at: u, to: dest) }
+            }
+        }
+        return music
+    }
+
+    var time: TimeInterval { audio?.currentTime ?? 0 }
+    var duration: TimeInterval { audio?.duration ?? 0 }
+    var sleepActive: Bool { sleepEnd != nil || sleepAfterSong }
+    var sleepStatus: String? {
+        if let end = sleepEnd { return "Stops at \(end.formatted(date: .omitted, time: .shortened))" }
+        return sleepAfterSong ? "Stops after this song" : nil
+    }
+    private var order: [Track] { shuffle ? shuffled : (context ?? tracks) }
+
+    /// What plays after the queue (wraps around when repeating all). Capped so huge libraries stay fast.
+    var upcoming: [Track] {
+        let o = order
+        guard let a = anchor, let i = o.firstIndex(of: a) else { return Array(o.prefix(100)) }
+        var rest = Array(o[(i + 1)...].prefix(100))
+        if repeatMode == .all, rest.count < 100 { rest += o[..<i].prefix(100 - rest.count) }
+        return rest
+    }
+
+    override init() {
+        super.init()
+        // Long-form audio is Apple's setting for music apps (proper AirPlay 2 behavior).
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, policy: .longFormAudio)
+        setupRemote()
+        observeSession()
+        // Show the saved song list on the very first frame, then check the folder for changes.
+        if let data = try? Data(contentsOf: libraryFile),
+           let items = try? JSONDecoder().decode([SavedTrack].self, from: data) {
+            tracks = items.map { Track(url: dir.appendingPathComponent($0.name, isDirectory: false), title: $0.title, artist: $0.artist, added: $0.added) }
+            syncAfterLibraryChange()
+            restore()
+        }
+        Task {
+            await reload()
+            restore()
+        }
+    }
+
+    // MARK: Library
+
+    /// nil if the folder can't be read (then the library is left alone instead of being wiped).
+    nonisolated private static func audioFiles(in dir: URL) -> [URL]? {
+        guard let all = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.creationDateKey], options: .skipsHiddenFiles)
+        else { return nil }
+        return all
+            .filter { exts.contains($0.pathExtension.lowercased()) }
+            // Built the same way as the saved list's URLs, so they always match.
+            // isDirectory: false skips a disk check per file.
+            .map { dir.appendingPathComponent($0.lastPathComponent, isDirectory: false) }
+    }
+
+    /// Small file in Caches with every song's tags, so launch doesn't re-read all the files.
+    private struct SavedTrack: Codable { let name, title, artist: String; let added: Date }
+    @ObservationIgnored private let libraryFile = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("library.json")
+
+    private func saveLibrary() {
+        let items = tracks.map { SavedTrack(name: $0.url.lastPathComponent, title: $0.title, artist: $0.artist, added: $0.added) }
+        let f = libraryFile
+        Task.detached(priority: .utility) { try? JSONEncoder().encode(items).write(to: f, options: .atomic) }
+    }
+
+    /// Lists the folder off the main thread and only reads tags for files it hasn't seen before.
+    func reload() async {
+        // One at a time; a request that arrives meanwhile (like "Open with Tunes" at launch) runs right after.
+        guard !reloading else { reloadAgain = true; return }
+        reloading = true
+        defer { reloading = false }
+        repeat {
+            reloadAgain = false
+            await reloadOnce()
+        } while reloadAgain
+    }
+
+    private func reloadOnce() async {
+        let d = dir
+        guard let urls = await Task.detached(priority: .utility, operation: { Self.audioFiles(in: d) }).value else { return }
+        let before = Set(tracks.map(\.url))
+        // Files removed outside the app (Files, a computer): drop their saved covers too.
+        Artwork.forget(before.subtracting(urls).map { $0 })
+        let fresh = urls.filter { !before.contains($0) }
+        var loaded: [Track] = []
+        if !fresh.isEmpty {
+            // At most 8 files at once, so importing hundreds of songs doesn't spike memory.
+            loaded = await withTaskGroup(of: Track.self) { group in
+                var pending = fresh.makeIterator()
+                for _ in 0..<8 { if let u = pending.next() { group.addTask { await Self.load(u) } } }
+                var out: [Track] = []
+                while let t = await group.next() {
+                    out.append(t)
+                    if let u = pending.next() { group.addTask { await Self.load(u) } }
+                }
+                return out
+            }
+        }
+        // Built after the await: a song deleted while tags were loading stays deleted.
+        let known = Dictionary(tracks.map { ($0.url, $0) }, uniquingKeysWith: { a, _ in a })
+        var list = urls.compactMap { known[$0] }
+        let fm = FileManager.default
+        list += loaded.filter { known[$0.url] == nil && fm.fileExists(atPath: $0.url.path) }
+        list.sort { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+        guard list != tracks else { return }
+        tracks = list
+        syncAfterLibraryChange()
+        saveLibrary()
+    }
+
+    nonisolated static func load(_ url: URL) async -> Track {
+        var title = url.deletingPathExtension().lastPathComponent, artist = ""
+        if let items = try? await AVURLAsset(url: url).load(.commonMetadata) {
+            for i in items {
+                guard let v = try? await i.load(.stringValue), !v.isEmpty else { continue }
+                if i.commonKey == .commonKeyTitle { title = v }
+                if i.commonKey == .commonKeyArtist { artist = v }
+            }
+        }
+        let added = (try? url.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
+        return Track(url: url, title: title, artist: artist, added: added)
+    }
+
+    /// Copies on a background thread so big imports don't freeze the app. Skips songs already in the library.
+    /// Files that can't be added are named in `importNotice` instead of vanishing without a word.
+    func importFiles(_ urls: [URL]) async {
+        let d = dir
+        let (skipped, replaced) = await Task.detached(priority: .userInitiated) { Self.copyIn(urls, to: d) }.value
+        if !replaced.isEmpty {
+            // A new version of a song: its cover and lyrics are read again (it keeps its place, plays and favorite).
+            Artwork.forget(replaced.map { dir.appendingPathComponent($0, isDirectory: false) })
+            if let c = current, replaced.contains(c.url.lastPathComponent) {
+                lyricsFor = nil
+                loadLyrics(c, duration: duration)
+            }
+        }
+        await reload()
+        guard !skipped.isEmpty else { return }
+        let kinds = "Pulse plays MP3, AAC (M4A, M4B), WAV, AIFF, FLAC and CAF files."
+        importNotice = skipped.count == 1 ? "“\(skipped[0])” couldn't be added. \(kinds)"
+            : "\(skipped.count) files couldn't be added (\(skipped.prefix(3).joined(separator: ", "))\(skipped.count > 3 ? "…" : "")). \(kinds)"
+    }
+
+    /// What Pulse is keeping on the iPhone, split by kind (Settings → Library → Storage).
+    struct StorageBreakdown: Equatable, Sendable {
+        var music: Int64 = 0
+        var lyrics: Int64 = 0
+        var artwork: Int64 = 0
+        /// The saved library/queue files and anything else the app keeps around.
+        var other: Int64 = 0
+        /// Room left on the iPhone (0 when it can't be read).
+        var free: Int64 = 0
+        var used: Int64 { music + lyrics + artwork + other }
+    }
+
+    /// Sizes of everything Pulse keeps on disk (songs, lyrics, covers, little save files) and the room left on the phone.
+    func storageBreakdown() async -> StorageBreakdown {
+        let d = dir
+        let extras = [libraryFile, queueFile]
+        return await Task.detached(priority: .utility) {
+            var s = StorageBreakdown()
+            s.music = (Self.audioFiles(in: d) ?? []).reduce(Int64(0)) { sum, u in
+                sum + Int64((try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+            }
+            s.lyrics = LyricsStore.diskUsage()
+            s.artwork = Artwork.diskUsage()
+            s.other = extras.reduce(Int64(0)) { sum, u in
+                sum + Int64((try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+            }
+            let home = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+            s.free = (try? home.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+                .volumeAvailableCapacityForImportantUsage) ?? 0
+            return s
+        }.value
+    }
+
+    /// Returns the names of the files that couldn't be added, and of the songs replaced by a new version.
+    nonisolated private static func copyIn(_ urls: [URL], to dir: URL) -> (skipped: [String], replaced: [String]) {
+        let fm = FileManager.default
+        // AirDrop / share sheet copies land in an "Inbox" folder inside the app (Documents/Inbox or tmp/…-Inbox):
+        // move those (no second copy left behind). Anything else (Files, iCloud Drive) is copied, the original stays.
+        let home = URL(fileURLWithPath: NSHomeDirectory()).resolvingSymlinksInPath().path
+        var inboxes = Set<URL>()
+        var skipped: [String] = []
+        var replaced: [String] = []
+        func size(_ u: URL) -> Int { (try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? -1 }
+        func length(_ u: URL) -> TimeInterval? { (try? AVAudioPlayer(contentsOf: u))?.duration }
+        for u in urls {
+            let ok = u.startAccessingSecurityScopedResource()
+            defer { if ok { u.stopAccessingSecurityScopedResource() } }
+            let src = u.resolvingSymlinksInPath()
+            let parent = src.deletingLastPathComponent()
+            let fromInbox = parent.lastPathComponent.hasSuffix("Inbox") && src.path.hasPrefix(home)
+            if fromInbox { inboxes.insert(parent) }
+            // Only formats the library can show, so nothing gets copied in and then "vanishes".
+            guard exts.contains(u.pathExtension.lowercased()) else {
+                skipped.append(u.lastPathComponent)
+                if fromInbox { try? fm.removeItem(at: u) }
+                continue
+            }
+            // AirDrop that launched the app: launch already moved it from Documents/Inbox into the library.
+            guard fm.fileExists(atPath: src.path) else {
+                if !fm.fileExists(atPath: dir.appendingPathComponent(u.lastPathComponent, isDirectory: false).path) {
+                    skipped.append(u.lastPathComponent)
+                }
+                continue
+            }
+            let base = u.deletingPathExtension().lastPathComponent, ext = u.pathExtension
+            var dest = dir.appendingPathComponent(u.lastPathComponent, isDirectory: false)
+            var n = 1, dup = false, update = false
+            while fm.fileExists(atPath: dest.path) {
+                // Same name and same size = already in the library. Same name and length but another size = a new
+                // version of that song (lyrics or a cover added to its tags). Same name, different song = "Name 2.mp3".
+                if dest.resolvingSymlinksInPath().path == src.path || size(dest) == size(src) { dup = true; break }
+                if let a = length(dest), let b = length(src), abs(a - b) < 1 { update = true; break }
+                n += 1
+                dest = dir.appendingPathComponent("\(base) \(n).\(ext)", isDirectory: false)
+            }
+            if dup {
+                if fromInbox { try? fm.removeItem(at: u) }
+                continue
+            }
+            if update {
+                // Swapped in under the old file's name, so its plays, favorite and place in the queue stay.
+                let tmp = dir.appendingPathComponent(".incoming-\(dest.lastPathComponent)", isDirectory: false)
+                do {
+                    try? fm.removeItem(at: tmp)
+                    if fromInbox { try fm.moveItem(at: u, to: tmp) } else { try fm.copyItem(at: u, to: tmp) }
+                    _ = try fm.replaceItemAt(dest, withItemAt: tmp)
+                    replaced.append(dest.lastPathComponent)
+                } catch {
+                    try? fm.removeItem(at: tmp)
+                    skipped.append(u.lastPathComponent)
+                }
+                continue
+            }
+            do {
+                if fromInbox { try fm.moveItem(at: u, to: dest) } else { try fm.copyItem(at: u, to: dest) }
+                // A copy keeps the original file's creation date: stamp it as added now, for Recently Added.
+                try? fm.setAttributes([.creationDate: Date.now], ofItemAtPath: dest.path)
+            } catch {
+                skipped.append(u.lastPathComponent)
+            }
+        }
+        // Don't leave empty "Inbox" folders behind.
+        for i in inboxes where (try? fm.contentsOfDirectory(atPath: i.path))?.isEmpty == true { try? fm.removeItem(at: i) }
+        return (skipped, replaced)
+    }
+
+    func delete(_ t: Track) {
+        let wasCurrent = current == t, wasPlaying = isPlaying
+        // Its last stretch counts in the totals now, before its own numbers go below: counted later (when the next song
+        // starts) it brought them back, so the deleted song stayed in the stats and a new file with its name inherited them.
+        if wasCurrent { logListening(); playingSince = nil }
+        try? FileManager.default.removeItem(at: t.url)
+        Artwork.forget([t.url])
+        // The list position moves to the song before it while the order still has it, so playing on goes to the song
+        // after the deleted one (the whole library's order is the library itself: removing it first lost the spot).
+        if anchor == t {
+            let o = order
+            if let i = o.firstIndex(of: t) { anchor = i > 0 ? o[i - 1] : nil }
+        }
+        tracks.removeAll { $0 == t }
+        if favorites.remove(t.url.lastPathComponent) != nil { saveFavorites() }
+        // Its own plays and times go too, so a later song with the same file name starts from zero.
+        stats.forgetSong(t.url.lastPathComponent)
+        stats.save()
+        LyricsStore.forget(t.url.lastPathComponent)
+        pruneLists()
+        // Like skipping: the queue or the list carries on (paused if it was paused) instead of everything stopping.
+        if wasCurrent, !advance(autoplay: wasPlaying) { stop() }
+        syncAfterLibraryChange()
+        saveLibrary()
+    }
+
+    /// Keeps the queue and shuffle order in step with the library, and stops if the playing file is gone.
+    private func syncAfterLibraryChange() {
+        pruneLists()
+        if let c = current, !tracks.contains(c) { stop() }
+        // A song lined up for gapless/crossfade may just have been deleted.
+        replan()
+    }
+
+    private func pruneLists() {
+        let all = Set(tracks)
+        // A deleted list position hands over to the closest earlier song that's still there,
+        // so playback carries on after it instead of starting over from the top of the list.
+        if let a = anchor, !all.contains(a) {
+            let o = order
+            anchor = o.firstIndex(of: a).flatMap { i in o[..<i].last(where: { all.contains($0) }) }
+        }
+        upNext.removeAll { !all.contains($0) }
+        if let c = context {
+            var left = c.filter { all.contains($0) }
+            if contextFollowsLibrary {
+                let have = Set(left)
+                left += tracks.filter { !have.contains($0) }
+            }
+            context = left.isEmpty ? nil : left
+        }
+        if shuffle {
+            let base = context ?? tracks
+            let baseSet = Set(base)
+            let kept = shuffled.filter { baseSet.contains($0) }
+            let keptSet = Set(kept)
+            shuffled = kept + base.filter { !keptSet.contains($0) }.shuffled()
+        }
+    }
+
+    func isFavorite(_ t: Track) -> Bool { favorites.contains(t.url.lastPathComponent) }
+
+    func toggleFavorite(_ t: Track) {
+        let k = t.url.lastPathComponent
+        if favorites.remove(k) == nil { favorites.insert(k) }
+        saveFavorites()
+    }
+
+    private func saveFavorites() { UserDefaults.standard.set(Array(favorites), forKey: "favorites") }
+
+    // MARK: Queue
+
+    func playNext(_ t: Track) { upNext.insert(t, at: 0); replan() }
+    func addToQueue(_ t: Track) { upNext.append(t); replan() }
+    func moveQueue(_ from: IndexSet, _ to: Int) { upNext.move(fromOffsets: from, toOffset: to); replan() }
+    func clearQueue() { upNext.removeAll(); replan() }
+
+    /// Rows act by index and song: if the queue moved on since the row was drawn (a song ended), the song is found again.
+    private func queueIndex(of t: Track, near i: Int) -> Int? {
+        upNext.indices.contains(i) && upNext[i] == t ? i : upNext.firstIndex(of: t)
+    }
+
+    func removeFromQueue(_ t: Track, at i: Int) {
+        guard let j = queueIndex(of: t, near: i) else { return }
+        upNext.remove(at: j)
+        replan()
+    }
+
+    /// Drag in the queue's Up Next list: changes the real play order (shuffled or not).
+    /// Matches `upcoming`: the songs after the current one, wrapping round when repeating all.
+    func moveUpcoming(_ from: IndexSet, _ to: Int) {
+        var o = order
+        guard !o.isEmpty else { return }
+        if let a = anchor, let i = o.firstIndex(of: a) {
+            var rest = Array(o[(i + 1)...])
+            if repeatMode == .all {
+                rest += o[..<i]
+                rest.move(fromOffsets: from, toOffset: to)
+                o = [a] + rest
+            } else {
+                rest.move(fromOffsets: from, toOffset: to)
+                o = Array(o[...i]) + rest
+            }
+        } else {
+            o.move(fromOffsets: from, toOffset: to)
+        }
+        if shuffle {
+            shuffled = o
+        } else {
+            // Dragging the whole library keeps it the whole library: songs added later still join the end.
+            if context == nil { contextFollowsLibrary = true }
+            context = o
+        }
+        replan()
+    }
+
+    func playFromQueue(_ t: Track, at i: Int) {
+        guard let j = queueIndex(of: t, near: i) else { return }
+        upNext.removeFirst(j + 1)
+        // Won't open: carry on with whatever comes next.
+        if !start(t) { next() }
+    }
+
+    /// Jump to a song further down the list without reshuffling. If it won't open, the list stays where it was.
+    func jump(to t: Track) {
+        let was = anchor
+        anchor = t
+        if !start(t) { anchor = was }
+    }
+
+    // MARK: Playback
+
+    /// Plays a song the user picked from a list. The list (favorites only, search results, sort) is what plays after it.
+    /// With shuffle on (or Always Shuffle), a new shuffle order starts from it.
+    func play(_ t: Track, in list: [Track]? = nil) {
+        setContext(list)
+        anchor = t
+        if UserDefaults.standard.bool(forKey: "alwaysShuffle"), !shuffle { setShuffle(true) }
+        if shuffle { reshuffle(first: t) }
+        // A file that won't open plays the next song instead.
+        if !start(t) { step(1) }
+    }
+
+    /// The Play / Shuffle buttons at the top of the song list.
+    func playAll(_ list: [Track], shuffled on: Bool) {
+        guard !list.isEmpty else { return }
+        setContext(list)
+        setShuffle(on)
+        let first = on ? list.randomElement()! : list[0]
+        anchor = first
+        if on { reshuffle(first: first) }
+        if !start(first) { step(1) }
+    }
+
+    private func setContext(_ list: [Track]?) {
+        context = (list == nil || list == tracks || list?.isEmpty == true) ? nil : list
+        contextFollowsLibrary = false
+    }
+
+    private func setShuffle(_ on: Bool) {
+        shuffle = on
+        UserDefaults.standard.set(on, forKey: "shuffle")
+    }
+
+    /// False if the file won't open (corrupt, half-copied), so callers can skip to the next one.
+    /// `ready` is a gapless player that's already running the song.
+    @discardableResult
+    private func start(_ t: Track, autoplay: Bool = true, at position: TimeInterval = 0, ready: AVAudioPlayer? = nil) -> Bool {
+        if ready == nil { discardPreload(); endFade() }
+        guard let a = ready ?? (try? AVAudioPlayer(contentsOf: t.url)) else {
+            isPlaying = audio?.isPlaying ?? false
+            updateNowPlaying()
+            return false
+        }
+        logListening()
+        listenedThisSong = 0
+        if audio !== a, audio !== fadingOut { audio?.stop() }
+        a.delegate = self
+        // No prepareToPlay(): it turns on the audio session, which would stop other apps' music
+        // just from opening Pulse. play() prepares by itself.
+        if ready == nil {
+            if position > 0, position < a.duration { a.currentTime = position }
+            if autoplay {
+                try? AVAudioSession.sharedInstance().setActive(true)
+                a.play()
+            }
+        }
+        audio = a
+        current = t
+        isPlaying = a.isPlaying
+        playingSince = a.isPlaying ? .now : nil
+        // Also when the same song starts over (repeat one, tapping it again): the lyrics follow from its start again
+        // instead of staying stuck on the last line.
+        seekCount &+= 1
+        // Remember it now: if iOS kills the app in the background later, launch picks up on this song.
+        UserDefaults.standard.set(t.url.lastPathComponent, forKey: "lastSong")
+        UserDefaults.standard.set(position, forKey: "lastTime")
+        // Shuffle never runs out: on the last song of a round (repeat off) a fresh round is lined up right after it,
+        // instead of the music stopping with an empty Up Next (the round is saved, so it ran low across launches).
+        if shuffle, repeatMode == .off, let a = anchor, shuffled.count > 1, shuffled.last == a { reshuffle(first: a) }
+        saveQueue()
+        loadLyrics(t, duration: a.duration)
+        // Art already in memory (the next song's is fetched ahead) shows on the same frame as the new title, also on
+        // the lock screen. Otherwise the placeholder shows while it loads: never the previous song's cover.
+        let hit = Artwork.cached(t.url, px: 1000)
+        if let hit {
+            art = hit
+            background = hit.map { Artwork.background(of: $0) } ?? Artwork.defaultBackground
+            lockArt = Artwork.nowPlaying(hit ?? Artwork.placeholder)
+        } else {
+            // Not in memory (iOS empties it while the app is in the background): a small copy saved for the song list
+            // stands in for the moment the big one takes to load, instead of a one-frame flash of the no-cover placeholder.
+            art = Artwork.anySmall(t.url)
+            if let art { background = Artwork.background(of: art) }
+            lockArt = nil
+        }
+        updateNowPlaying()
+        if hit == nil {
+            Task {
+                let (img, bg) = await Artwork.forPlayer(t.url)
+                guard current == t else { return }
+                art = img
+                background = bg
+                lockArt = Artwork.nowPlaying(img ?? Artwork.placeholder)
+                updateNowPlaying()
+            }
+        }
+        planGapless()
+        if let n = gaplessNext(), n != t { Task { _ = await Artwork.load(n.url, px: 1000) } }
+        return true
+    }
+
+    // MARK: Gapless
+
+    /// What finished() will play next, or nil if playback stops there.
+    /// `left`: time left in the playing song. finished() passes 0, because a finished player's time is back at 0
+    /// (reading it then made a running sleep timer cut off a gapless song that had already started).
+    private func gaplessNext(left: TimeInterval? = nil) -> Track? {
+        guard !sleepAfterSong, let a = audio else { return nil }
+        // The sleep timer runs out within 7 s of this song's end: nothing more (finished() stops there by the same rule).
+        // A next song lined up anyway started at full volume and got cut off a few seconds later.
+        if let e = sleepEnd, e.timeIntervalSinceNow < (left ?? a.duration - a.currentTime) + 7 { return nil }
+        if repeatMode == .one { return current }
+        if let q = upNext.first { return q }
+        let o = order
+        guard !o.isEmpty else { return nil }
+        guard let an = anchor, let i = o.firstIndex(of: an) else { return o.first }
+        if i == o.count - 1 { return repeatMode == .all ? o[0] : nil }
+        return o[i + 1]
+    }
+
+    /// Settings → Crossfade, in seconds (0 = off, then gapless).
+    private var crossfade: TimeInterval { min(max(UserDefaults.standard.double(forKey: "crossfade"), 0), 12) }
+
+    /// Runs on every song start, resume and seek: opens the next song a few seconds before the end
+    /// (file open + buffering is the "short time" between songs). Without crossfade it's scheduled ~1 s before
+    /// the end to start on the exact sample the current one stops. With crossfade the two overlap and blend.
+    private func planGapless() {
+        gaplessTask?.cancel()
+        discardPreload()
+        guard let a = audio, a.isPlaying else { return }
+        gaplessTask = Task { [weak self] in
+            // Crossfade is read when it's needed (and Settings re-plans on a change), so a new length counts for this song too.
+            guard let self, await self.wait(untilLeft: max(6, self.crossfade + 5), a) else { return }
+            guard let t = self.gaplessNext(), let p = try? AVAudioPlayer(contentsOf: t.url) else { return }
+            p.delegate = self
+            p.prepareToPlay()
+            self.preload = (t, p, false)
+            // Short songs never get more than half of themselves faded.
+            let cf = min(self.crossfade, a.duration / 2, p.duration / 2)
+            if cf >= 0.5 {
+                guard await self.wait(untilLeft: cf, a), self.preload?.player === p, self.gaplessNext() == t else { return }
+                self.preload = nil
+                // Woken a little late: fade over what's really left, so the old song still reaches silence instead of cutting off.
+                self.blend(from: a, to: p, track: t, over: max(0.3, min(cf, a.duration - a.currentTime)))
+            } else {
+                guard await self.wait(untilLeft: 1, a), self.preload?.player === p, self.gaplessNext() == t else { return }
+                // If it couldn't be scheduled, drop it: the song end then starts the next one normally instead of
+                // taking over a player that never started (silence).
+                if p.play(atTime: a.deviceCurrentTime + max(0, a.duration - a.currentTime)) {
+                    self.preload?.armed = true
+                } else {
+                    self.discardPreload()
+                }
+            }
+        }
+    }
+
+    /// New song fades in while the old one fades out; the player shows the new song straight away.
+    private func blend(from old: AVAudioPlayer, to p: AVAudioPlayer, track t: Track, over cf: TimeInterval) {
+        endFade()
+        let target = old.volume
+        p.volume = 0
+        p.play()
+        p.setVolume(target, fadeDuration: cf)
+        old.setVolume(0, fadeDuration: cf)
+        fadingOut = old
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(cf + 0.3))
+            guard let self, self.fadingOut === old else { return }
+            self.endFade()
+        }
+        adopt(t, p)
+    }
+
+    private func endFade() {
+        fadingOut?.stop()
+        fadingOut = nil
+    }
+
+    /// Takes over a next song that's already playing, moving the queue/list along like next() would.
+    private func adopt(_ t: Track, _ p: AVAudioPlayer) {
+        if repeatMode != .one {
+            if !upNext.isEmpty { upNext.removeFirst() } else { anchor = t }
+        }
+        start(t, ready: p)
+    }
+
+    private func wait(untilLeft s: TimeInterval, _ a: AVAudioPlayer) async -> Bool {
+        while !Task.isCancelled {
+            guard audio === a, a.isPlaying else { return false }
+            let left = a.duration - a.currentTime - s
+            if left <= 0 { return true }
+            // One long sleep can wake up seconds late (iOS bunches timers together, more with the screen off), which missed
+            // the crossfade/gapless moment and left a short gap between songs. Sleeping half the time left each round
+            // (about 9 wake-ups per song) with a tight tolerance lands on time. Pause, seek, skip and calls cancel it.
+            try? await Task.sleep(for: .seconds(left > 1 ? left / 2 : left), tolerance: .milliseconds(10))
+        }
+        return false
+    }
+
+    private func discardPreload() {
+        preload?.player.stop()
+        preload = nil
+    }
+
+    /// Queue, order, repeat or sleep timer changed: line up the right next song. Always, also when nothing was
+    /// lined up (last song, then Play Next): otherwise that song started with a gap instead of gapless/crossfade.
+    private func replan() { planGapless() }
+
+    /// Settings changed (crossfade length): plan the end of this song again with the new value.
+    func refreshPlan() { planGapless() }
+
+    nonisolated static func embeddedLyrics(_ url: URL) async -> String? {
+        guard let items = try? await AVURLAsset(url: url).load(.metadata) else { return nil }
+        for i in items where i.identifier == .iTunesMetadataLyrics || i.identifier == .id3MetadataUnsynchronizedLyric {
+            if let v = try? await i.load(.stringValue) {
+                let s = v.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !s.isEmpty { return s }
+            }
+        }
+        return nil
+    }
+
+    /// Timed lyrics saved earlier, else the file's own lyrics, then LRCLIB (once per song, saved for offline after):
+    /// timed lyrics found there replace the file's plain ones.
+    private func loadLyrics(_ t: Track, duration: TimeInterval) {
+        let key = t.url.lastPathComponent
+        guard lyricsFor != key else { return }
+        lyricsFor = key
+        lyricsTask?.cancel()
+        // The saved copy is a few KB: read right away, so saved timed lyrics show on the same frame as the new song
+        // (waiting for it flashed the loading spinner at every song change).
+        let saved = LyricsStore.saved(key)
+        lyrics = saved?.synced.flatMap { Lyrics(synced: $0, key: key) }
+        lyricsLoading = true
+        lyricsTask = Task { [weak self] in
+            let embedded = await Player.embeddedLyrics(t.url)
+            guard let self, !Task.isCancelled, self.lyricsFor == key else { return }
+            // Timed lyrics inside the file itself (LRC text in its lyrics tag) win: someone put them there on purpose.
+            if let e = embedded, let l = Lyrics(synced: e, key: key, online: false) {
+                self.lyrics = l
+                self.lyricsLoading = false
+                return
+            }
+            if self.lyrics?.synced == true { self.lyricsLoading = false; return }
+            if let embedded { self.lyrics = Lyrics(plain: embedded, key: key, online: false) }
+            var s = saved
+            // Not asked yet, or LRCLIB had nothing a week ago (it keeps growing): ask.
+            let ask = s.map { $0.synced == nil && $0.plain == nil && !$0.instrumental && $0.checked.timeIntervalSinceNow < -7 * 86400 } ?? true
+            if ask, let fresh = await LyricsStore.fetch(title: t.title, artist: t.artist, duration: duration) {
+                s = fresh
+                await LyricsStore.save(fresh, key)
+            }
+            guard !Task.isCancelled, self.lyricsFor == key else { return }
+            if let sy = s?.synced, let l = Lyrics(synced: sy, key: key) {
+                self.lyrics = l
+            } else if self.lyrics == nil, let p = s?.plain {
+                self.lyrics = Lyrics(plain: p, key: key, online: true)
+            }
+            self.lyricsLoading = false
+        }
+    }
+
+    func resume(_ on: Bool) {
+        guard let a = audio else {
+            // Nothing loaded (first launch, or the last song was deleted): the queue and the list come first.
+            if on, !advance(), let f = shuffle ? tracks.randomElement() : tracks.first { play(f) }
+            return
+        }
+        if on {
+            try? AVAudioSession.sharedInstance().setActive(true)
+            // A pause in the middle of a crossfade leaves the volume part-way: back to full.
+            if sleepEnd == nil { a.volume = 1 }
+            a.play()
+            planGapless()
+        } else {
+            a.pause()
+            gaplessTask?.cancel()
+            discardPreload()
+            endFade()
+            // A real pause (lock screen, headphones unplugged during a call) cancels auto-resume after the call.
+            resumeAfterInterruption = false
+            saveState()
+        }
+        isPlaying = a.isPlaying
+        logListening()
+        updateNowPlaying()
+    }
+
+    /// Adds the time played since the last check to the stats, then starts a new stretch if still playing.
+    /// Runs on every play/pause/song change, so it costs nothing while music plays.
+    func logListening() {
+        let now = Date.now
+        if let since = playingSince, let t = current {
+            let d = min(now.timeIntervalSince(since), 6 * 3600)
+            if d >= 1 {
+                let song = t.url.lastPathComponent
+                stats.seconds += d
+                stats.artists[t.artist.isEmpty ? "Unknown Artist" : t.artist, default: 0] += d
+                stats.songs[song, default: 0] += d
+                stats.days[ListenStats.dayKey(since), default: 0] += d
+                stats.hours[String(Calendar.current.component(.hour, from: since)), default: 0] += d
+                if stats.firstPlayed[song] == nil { stats.firstPlayed[song] = since }
+                stats.lastPlayed[song] = now
+                // A "play" = 30 seconds of the same song, like streaming services count it.
+                if listenedThisSong < 30, listenedThisSong + d >= 30 {
+                    stats.plays += 1
+                    stats.songPlays[song, default: 0] += 1
+                }
+                listenedThisSong += d
+                stats.save()
+            }
+        }
+        playingSince = (audio?.isPlaying ?? false) ? now : nil
+    }
+
+    func importStats(_ s: ListenStats, merge: Bool) {
+        logListening()
+        if merge { stats.merge(s) } else { stats = s }
+        stats.save()
+    }
+
+    func resetStats() {
+        stats = ListenStats()
+        stats.save()
+        listenedThisSong = 0
+        playingSince = (audio?.isPlaying ?? false) ? .now : nil
+    }
+
+    /// 0...1 levels for the playing badge's 7 bars, left to right from bass to treble, like Apple Music.
+    /// A small window of the song right at the play position is read and split into frequency bands,
+    /// so a kick drum lifts the left bar and hi-hats the right one. Falls back to loudness if the file can't be read.
+    func meter() -> [Float] {
+        guard let a = audio, a.isPlaying, let t = current else { return Array(repeating: 0, count: Spectrum.bands) }
+        if let bands = spectrum.levels(url: t.url, at: a.currentTime) { return bands }
+        // Metering costs a little on every audio buffer: only switch it on when it's needed.
+        if !a.isMeteringEnabled { a.isMeteringEnabled = true }
+        a.updateMeters()
+        var db: Float = 0
+        for c in 0..<a.numberOfChannels { db += a.averagePower(forChannel: c) }
+        db = max(-50, db / Float(max(1, a.numberOfChannels))) // silence is -160: don't let it wreck the range
+        meterHigh = max(db, meterHigh - 0.15)
+        meterLow = min(db, meterLow + 0.3)
+        if meterHigh - meterLow < 6 { meterLow = meterHigh - 6 }
+        let v = max(0, min(1, (db - meterLow) / (meterHigh - meterLow)))
+        meterHistory.insert(v, at: 0)
+        meterHistory.removeLast()
+        return [meterHistory[4], meterHistory[2], meterHistory[0], meterHistory[1], meterHistory[3], meterHistory[5], meterHistory[6]]
+            .map { 0.15 + 0.75 * $0 }
+    }
+
+    /// The loudness fallback above costs a little on every bit of audio: off whenever the bars aren't showing.
+    func stopMeter() { if audio?.isMeteringEnabled == true { audio?.isMeteringEnabled = false } }
+
+    func toggle() { resume(!(audio?.isPlaying ?? false)) }
+
+    /// Next button, lock screen, mini player swipe. Past the last song with repeat off it stops there, like the song ending
+    /// (it used to wrap round to the first song).
+    func next() { if !advance() { endOfList() } }
+
+    /// The queue first (skipping files that won't open), then the list. False if nothing could start.
+    @discardableResult
+    private func advance(autoplay: Bool = true) -> Bool {
+        while !upNext.isEmpty { if start(upNext.removeFirst(), autoplay: autoplay) { return true } }
+        return step(1, autoplay: autoplay)
+    }
+
+    /// Paused at the start of the song, as if it had played to the end.
+    private func endOfList() {
+        guard let a = audio else { return }
+        resume(false)
+        a.currentTime = 0
+        seekCount &+= 1
+        updateNowPlaying()
+        releaseSession()
+    }
+
+    /// `restart: false` always goes to the previous song (mini player swipe), like Apple Music.
+    func prev(restart: Bool = true) {
+        if restart, time > 3 { seek(0); return }
+        // Coming back from a queued song returns to the song the list was on.
+        if let a = anchor, current != a, start(a) { return }
+        // First song with repeat off: back to its start, instead of jumping to the end of the list.
+        if !step(-1) { seek(0) }
+    }
+
+    /// Bumped on every seek so the paused progress bar redraws (its timer is stopped while paused).
+    private(set) var seekCount = 0
+
+    @ObservationIgnored private var seekID = 0
+
+    func seek(_ t: TimeInterval) {
+        guard let a = audio else { return }
+        let target = min(max(0, t), max(0, a.duration - 0.5))
+        // AVAudioPlayer can drop a jump made while it plays and snap back to where it was a moment later.
+        // Pausing around the jump makes it stick; a check shortly after redoes it once if it still didn't.
+        let wasPlaying = a.isPlaying
+        if wasPlaying { a.pause() }
+        a.currentTime = target
+        if wasPlaying { a.play() }
+        seekCount &+= 1
+        seekID &+= 1
+        planGapless()
+        updateNowPlaying()
+        guard wasPlaying else { return }
+        let id = seekID, asked = Date.now
+        Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(600))
+            guard let self, self.seekID == id, self.audio === a, a.isPlaying else { return }
+            let expected = target + Date.now.timeIntervalSince(asked)
+            guard abs(a.currentTime - expected) > 2, expected < a.duration - 1 else { return }
+            a.currentTime = expected
+            self.seekCount &+= 1
+            self.updateNowPlaying()
+        }
+    }
+
+    func toggleShuffle() {
+        setShuffle(!shuffle)
+        if shuffle { reshuffle(first: anchor ?? current) }
+        replan()
+    }
+
+    func cycleRepeat() {
+        repeatMode = switch repeatMode { case .off: .all; case .all: .one; case .one: .off }
+        UserDefaults.standard.set(repeatMode.rawValue, forKey: "repeat")
+        replan()
+    }
+
+    func stop() {
+        gaplessTask?.cancel()
+        discardPreload()
+        endFade()
+        logListening()
+        playingSince = nil
+        audio?.stop()
+        audio = nil
+        current = nil
+        isPlaying = false
+        art = nil
+        lyricsTask?.cancel()
+        lyricsFor = nil
+        lyrics = nil
+        lyricsLoading = false
+        background = Artwork.defaultBackground
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        saveState()
+        releaseSession()
+    }
+
+    /// Playback is over (end of the list, sleep timer, stopped): hand the audio back so a podcast or another app
+    /// that Pulse interrupted can carry on. A normal pause keeps it, like Apple Music.
+    private func releaseSession() {
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+
+    private func reshuffle(first: Track?) {
+        var s = (context ?? tracks).shuffled()
+        if let f = first, let i = s.firstIndex(of: f) { s.swapAt(0, i) }
+        shuffled = s
+    }
+
+    /// False at the start or end of the list with repeat off (nothing to move to), or if nothing would open.
+    @discardableResult
+    private func step(_ d: Int, autoplay: Bool = true) -> Bool {
+        let o = order
+        guard !o.isEmpty else { return false }
+        var i = anchor.flatMap { o.firstIndex(of: $0) } ?? (d > 0 ? -1 : 0)
+        // A broken file doesn't stop the whole playlist: try up to 10 songs in a row.
+        for _ in 0..<min(o.count, 10) {
+            i += d
+            if !o.indices.contains(i) {
+                guard repeatMode == .all else { return false }
+                i = (i % o.count + o.count) % o.count
+            }
+            anchor = o[i]
+            if start(o[i], autoplay: autoplay) { return true }
+        }
+        return false
+    }
+
+    private func finished() {
+        guard let t = current else { return }
+        logListening()
+        // The next song is already playing from the exact end: just take it over.
+        let pre = preload
+        preload = nil
+        if let pre, pre.armed, !sleepAfterSong, pre.track == gaplessNext(left: 0) {
+            adopt(pre.track, pre.player)
+            return
+        }
+        pre?.player.stop()
+        // "End of Song", or the timer runs out in the next few seconds (it's already fading out):
+        // stop here instead of starting another song at full volume only to cut it off.
+        if sleepAfterSong || (sleepEnd.map { $0.timeIntervalSinceNow < 7 } ?? false) {
+            sleepAfterSong = false
+            isPlaying = false
+            updateNowPlaying()
+            releaseSession()
+            return
+        }
+        if repeatMode == .one { start(t); return }
+        // End of the list with repeat off (or nothing left that opens).
+        if !advance() {
+            isPlaying = false
+            updateNowPlaying()
+            releaseSession()
+        }
+    }
+
+    // Only react if it's still the current player: a late callback after a skip must not skip again.
+    nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        let id = ObjectIdentifier(player)
+        Task { @MainActor in
+            guard let a = self.audio, ObjectIdentifier(a) == id else { return }
+            self.finished()
+        }
+    }
+
+    nonisolated func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: (any Error)?) {
+        let id = ObjectIdentifier(player)
+        Task { @MainActor in
+            guard let a = self.audio, ObjectIdentifier(a) == id else { return }
+            self.next()
+        }
+    }
+
+    // MARK: Sleep timer
+
+    /// Fades out over the last 6 seconds, then pauses. nil turns the timer off.
+    func setSleepTimer(minutes: Int?) {
+        sleepTask?.cancel()
+        sleepTask = nil
+        sleepAfterSong = false
+        sleepEnd = nil
+        audio?.volume = 1
+        defer { replan() }
+        guard let m = minutes else { return }
+        let total = Double(m * 60)
+        let end = Date.now.addingTimeInterval(total)
+        sleepEnd = end
+        sleepTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(total - 6))
+            guard !Task.isCancelled, let self else { return }
+            // Woke up long after the end (app was suspended while paused): the timer already ran out.
+            guard Date.now < end.addingTimeInterval(20) else { self.sleepEnd = nil; return }
+            self.audio?.setVolume(0, fadeDuration: 6)
+            try? await Task.sleep(for: .seconds(6))
+            guard !Task.isCancelled else { return }
+            self.resume(false)
+            self.audio?.volume = 1
+            self.sleepEnd = nil
+            self.releaseSession()
+        }
+    }
+
+    func sleepAtEndOfSong() {
+        setSleepTimer(minutes: nil)
+        sleepAfterSong = true
+        replan()
+    }
+
+    // MARK: Remember the last song between launches
+
+    func saveState() {
+        stopMeter()
+        logListening()
+        let d = UserDefaults.standard
+        d.set(current?.url.lastPathComponent, forKey: "lastSong")
+        d.set(time, forKey: "lastTime")
+        saveQueue()
+    }
+
+    /// Playing Next, the list being played (favorites, search, your dragged order) and the shuffle order, by file name,
+    /// so a relaunch carries on exactly where it was instead of only on the same song.
+    private struct SavedQueue: Codable {
+        var upNext: [String]
+        var context: [String]?
+        var followsLibrary: Bool
+        var shuffled: [String]
+        var anchor: String?
+    }
+
+    @ObservationIgnored private let queueFile = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("queue.json", isDirectory: false)
+
+    private func saveQueue() {
+        let name = { (t: Track) -> String in t.url.lastPathComponent }
+        let q = SavedQueue(upNext: upNext.map(name), context: context?.map(name), followsLibrary: contextFollowsLibrary,
+                           shuffled: shuffle ? shuffled.map(name) : [], anchor: anchor.map(name))
+        try? JSONEncoder().encode(q).write(to: queueFile, options: .atomic)
+    }
+
+    /// True if a saved shuffle order came back (then it isn't reshuffled).
+    private func restoreQueue() -> Bool {
+        guard let data = try? Data(contentsOf: queueFile),
+              let q = try? JSONDecoder().decode(SavedQueue.self, from: data) else { return false }
+        let byName = Dictionary(tracks.map { ($0.url.lastPathComponent, $0) }, uniquingKeysWith: { a, _ in a })
+        let named = { (names: [String]) -> [Track] in names.compactMap { byName[$0] } }
+        upNext = named(q.upNext)
+        if let c = q.context.map(named), !c.isEmpty { context = c } else { context = nil }
+        contextFollowsLibrary = q.followsLibrary && context != nil
+        anchor = q.anchor.flatMap { byName[$0] }
+        let hadShuffle = shuffle && !q.shuffled.isEmpty
+        if hadShuffle { shuffled = named(q.shuffled) }
+        // Songs added or removed since then are folded in.
+        pruneLists()
+        return hadShuffle
+    }
+
+    private func restore() {
+        guard current == nil, let name = UserDefaults.standard.string(forKey: "lastSong"),
+              let t = tracks.first(where: { $0.url.lastPathComponent == name }) else { return }
+        let hadShuffle = restoreQueue()
+        if anchor == nil { anchor = t }
+        // With shuffle on (and no saved order), the restored song goes first so the rest of the library still plays after it.
+        if shuffle, !hadShuffle { reshuffle(first: t) }
+        guard start(t, autoplay: false, at: UserDefaults.standard.double(forKey: "lastTime")), let a = audio else { return }
+        // Nothing else playing: get the audio hardware and this song ready now, so the first tap on play is instant.
+        // With other music playing, leave it alone (turning the session on would stop it).
+        guard !AVAudioSession.sharedInstance().isOtherAudioPlaying else { return }
+        let id = ObjectIdentifier(a)
+        Task.detached(priority: .userInitiated) { [weak self] in
+            try? AVAudioSession.sharedInstance().setActive(true)
+            await self?.prepareRestored(id)
+        }
+    }
+
+    private func prepareRestored(_ id: ObjectIdentifier) {
+        guard let a = audio, ObjectIdentifier(a) == id, !a.isPlaying else { return }
+        a.prepareToPlay()
+    }
+
+    // MARK: Lock screen / Control Center
+
+    private func updateNowPlaying() {
+        guard let t = current, let a = audio else { return }
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: t.title,
+            MPMediaItemPropertyArtist: t.artist,
+            MPMediaItemPropertyPlaybackDuration: a.duration,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: a.currentTime,
+            MPNowPlayingInfoPropertyPlaybackRate: a.isPlaying ? 1.0 : 0.0,
+            MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
+            MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
+        ]
+        if let lockArt { info[MPMediaItemPropertyArtwork] = lockArt }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+
+    private func setupRemote() {
+        let c = MPRemoteCommandCenter.shared()
+        c.playCommand.addTarget { [weak self] _ in Task { @MainActor in self?.resume(true) }; return .success }
+        c.pauseCommand.addTarget { [weak self] _ in Task { @MainActor in self?.resume(false) }; return .success }
+        c.togglePlayPauseCommand.addTarget { [weak self] _ in Task { @MainActor in self?.toggle() }; return .success }
+        c.nextTrackCommand.addTarget { [weak self] _ in Task { @MainActor in self?.next() }; return .success }
+        c.previousTrackCommand.addTarget { [weak self] _ in Task { @MainActor in self?.prev() }; return .success }
+        c.changePlaybackPositionCommand.addTarget { [weak self] e in
+            guard let pos = (e as? MPChangePlaybackPositionCommandEvent)?.positionTime else { return .commandFailed }
+            Task { @MainActor in self?.seek(pos) }
+            return .success
+        }
+    }
+
+    private func observeSession() {
+        let nc = NotificationCenter.default
+        // Calls, alarms, Siri: show paused, and pick back up if iOS says we should.
+        nc.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] n in
+            let began = (n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt) == AVAudioSession.InterruptionType.began.rawValue
+            let opts = n.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+            let shouldResume = opts & AVAudioSession.InterruptionOptions.shouldResume.rawValue != 0
+            Task { @MainActor in
+                guard let self else { return }
+                if began {
+                    self.resumeAfterInterruption = self.isPlaying
+                    // iOS has usually paused it already; making sure means the call's time never counts as listening.
+                    self.audio?.pause()
+                    self.isPlaying = false
+                    self.gaplessTask?.cancel()
+                    self.discardPreload()
+                    self.endFade()
+                    self.logListening()
+                    self.updateNowPlaying()
+                } else {
+                    let again = shouldResume && self.resumeAfterInterruption
+                    self.resumeAfterInterruption = false
+                    if again { self.resume(true) }
+                }
+            }
+        }
+        // Headphones unplugged or Bluetooth disconnected: pause instead of blasting the speaker.
+        nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] n in
+            let reason = n.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+            guard reason == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue else { return }
+            Task { @MainActor in self?.resume(false) }
+        }
+        // The system's audio service restarted (rare): every player object is dead. Set up again, reload the song paused.
+        nc.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.recoverFromReset() }
+        }
+    }
+
+    private func recoverFromReset() {
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, policy: .longFormAudio)
+        gaplessTask?.cancel()
+        preload = nil
+        fadingOut = nil
+        guard let t = current else { return }
+        let at = time
+        audio = nil
+        start(t, autoplay: false, at: at)
+    }
+}
+
+/// Splits a short slice of the song into 7 frequency bands (bass → treble) with an FFT, for the playing wave.
+/// Like the lock screen's: every band is measured against the loudest one lately, so a band with little in it (no bass
+/// in an intro) shrinks to a dot and grows when the beat comes in, instead of every bar always jumping to the top.
+/// Reads its own copy of the file at the play position, so playback itself is untouched.
+/// Only runs while the wave is on screen (~12 times a second, well under a millisecond each).
+@MainActor final class Spectrum {
+    static let bands = 7
+    private static let n = 2048
+    private static let log2n = vDSP_Length(11)
+    /// Band edges in Hz, about an octave each.
+    private static let edges: [Double] = [40, 90, 180, 360, 720, 1500, 3500, 10000]
+    private var url: URL?
+    private var file: AVAudioFile?
+    private var buffer: AVAudioPCMBuffer?
+    private var failed = false
+    private let setup = vDSP_create_fftsetup(11, FFTRadix(kFFTRadix2))
+    private var window = [Float](repeating: 0, count: 2048)
+    /// The loudest band lately, falling slowly: the top of every bar.
+    private var peak: Float?
+    private var db = [Float](repeating: -120, count: 7)
+    private var shown = [Float](repeating: 0, count: 7)
+    // Made once and reused: no new memory 12 times a second.
+    private var mono = [Float](repeating: 0, count: 2048)
+    private var re = [Float](repeating: 0, count: 1024)
+    private var im = [Float](repeating: 0, count: 1024)
+    private var mags = [Float](repeating: 0, count: 1024)
+
+    init() { vDSP_hann_window(&window, vDSP_Length(Self.n), Int32(vDSP_HANN_NORM)) }
+
+    func levels(url u: URL, at time: TimeInterval) -> [Float]? {
+        if u != url {
+            url = u
+            file = try? AVAudioFile(forReading: u)
+            buffer = file.flatMap { AVAudioPCMBuffer(pcmFormat: $0.processingFormat, frameCapacity: AVAudioFrameCount(Self.n)) }
+            failed = file == nil || buffer == nil
+            peak = nil
+        }
+        guard !failed, let file, let buffer, let setup, file.length > Int64(Self.n) else { return nil }
+        let rate = file.processingFormat.sampleRate
+        file.framePosition = max(0, min(AVAudioFramePosition(time * rate), file.length - AVAudioFramePosition(Self.n)))
+        guard (try? file.read(into: buffer, frameCount: AVAudioFrameCount(Self.n))) != nil,
+              let ch = buffer.floatChannelData, Int(buffer.frameLength) == Self.n else { return nil }
+
+        // Mono mix, then the window that keeps the bands clean.
+        let chans = Int(buffer.format.channelCount), len = vDSP_Length(Self.n), half = vDSP_Length(Self.n / 2)
+        mono.withUnsafeMutableBufferPointer { m in
+            let p = m.baseAddress!
+            vDSP_vclr(p, 1, len)
+            for c in 0..<chans { vDSP_vadd(p, 1, ch[c], 1, p, 1, len) }
+            vDSP_vmul(p, 1, window, 1, p, 1, len)
+        }
+
+        re.withUnsafeMutableBufferPointer { rp in
+            im.withUnsafeMutableBufferPointer { ip in
+                var split = DSPSplitComplex(realp: rp.baseAddress!, imagp: ip.baseAddress!)
+                mono.withUnsafeBytes { raw in
+                    vDSP_ctoz(raw.bindMemory(to: DSPComplex.self).baseAddress!, 2, &split, 1, half)
+                }
+                vDSP_fft_zrip(setup, &split, 1, Self.log2n, FFTDirection(FFT_FORWARD))
+                mags.withUnsafeMutableBufferPointer { mp in vDSP_zvmags(&split, 1, mp.baseAddress!, 1, half) }
+            }
+        }
+
+        let binHz = rate / Double(Self.n)
+        for b in 0..<Self.bands {
+            // Clamped so every band keeps at least one bin: in files at 8 kHz or below the top bands lie past the
+            // highest frequency, and a negative bin count crashed the app here.
+            let lo = min(max(1, Int(Self.edges[b] / binHz)), Self.n / 2 - 2)
+            let hi = min(Self.n / 2 - 1, max(lo + 1, Int(Self.edges[b + 1] / binHz)))
+            var sum: Float = 0
+            mags.withUnsafeBufferPointer { mp in vDSP_sve(mp.baseAddress! + lo, 1, &sum, vDSP_Length(hi - lo)) }
+            // The band's whole energy (not per bin): octave bands then come out about even for normal music.
+            db[b] = 10 * log10(sum + 1e-12)
+        }
+        let loudest = db.max() ?? -120
+        let top = max(loudest, (peak ?? loudest) - 0.1)
+        peak = top
+        var out = [Float](repeating: 0, count: Self.bands)
+        for b in 0..<Self.bands {
+            // 30 dB below the loudest band = a dot.
+            let v = max(0, min(1, (db[b] - (top - 30)) / 30))
+            // Rises quickly on a hit, settles a little slower: smooth like Apple's, still on the beat.
+            shown[b] = v > shown[b] ? shown[b] * 0.3 + v * 0.7 : shown[b] * 0.65 + v * 0.35
+            out[b] = shown[b]
+        }
+        return out
+    }
+}
